@@ -42,6 +42,7 @@
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
 #include "colorfilter.h"   /* before patches.h: Color filter types (PR #105, SoftCastleCode) */
+#include "own_diag.h"      /* own-block skip reasons (#210) */
 #ifdef PRIVATE
 #include "patches_private.h"
 #else
@@ -308,13 +309,14 @@ static int64_t now_ms(void) {
    A payload sent again while the game runs finds the block and keeps it. */
 #define OWN_RVA   0xE800000u
 #define OWN_SZ    0x40000u
-#define OL_CAVE   0x8F69380u                  /* asm/ownload.asm (outside LPZ Framegen's 0x8F6A600..0x8F6BD31) */
+#define OL_CAVE   OWN_DIAG_CAVE               /* asm/ownload.asm (outside LPZ Framegen's 0x8F6A600..0x8F6BD31) */
 #define OL_SITE   0x8412402u                  /* CPad::Update after scePadReadState (the Gyro aim site) */
 #define OL_S      0xE7C5500u                  /* {u64 mmap, u32 req, u32 prot, u64 result} */
 static const char OL_HEX[] = "5051b801000000b903000000f00fb10d74c185055958755b50515256574150415141524153554889e54883e4f0488d3d4c6c8905be000004008b154dc18505b9125000004983c8ff4531c9ff152fc1850548890538c18505c70526c18505020000004889ec5d415b415a415941585f5e5a595883bbb005000000e90a904aff";
 static const uint8_t OL_ORIG[7] = { 0x83, 0xbb, 0xb0, 0x05, 0x00, 0x00, 0x00 };   /* cmp dword [rbx+0x5b0], 0 */
 static int g_own;                             /* 1 = the block is in this game process */
 static int g_own_pending;                     /* 1 = not made yet: own_tick waits for the game to finish starting */
+static int g_own_cave_busy;                   /* 1 = the loader cave holds foreign bytes (another tool) */
 /* one call fn(OWN, OWN_SZ, prot, flags, -1, 0) through the loader on the pad thread (fn = mmap, or the exec test);
    0 = the game ran it (*res = rax), -1 = not run */
 static int own_load(uint64_t base, uint64_t mm, uint32_t prot, uint64_t *res) {
@@ -324,7 +326,7 @@ static int own_load(uint64_t base, uint64_t mm, uint32_t prot, uint64_t *res) {
         lg("Own block: pad site %x is not original (an older Gyro aim or another tool): no block", OL_SITE); return -1;
     }
     if (phys_rw(base + OL_CAVE, cur, (size_t)n, 0)) return -1;
-    for (int i = 0; i < n; i++) if (cur[i] && cur[i] != cave[i]) { lg("Own block: loader cave %x not free", OL_CAVE); return -1; }
+    for (int i = 0; i < n; i++) if (cur[i] && cur[i] != cave[i]) { g_own_cave_busy = 1; lg("Own block: loader cave %x not free", OL_CAVE); return -1; }
     struct { uint64_t fn; uint32_t req, prot; uint64_t res; } st = { mm, 0, prot, 0 };
     uint32_t req = 1;
     uint8_t jmp[7] = { 0xe9, 0, 0, 0, 0, 0x90, 0x90 }; int32_t rel = (int32_t)(OL_CAVE - (OL_SITE + 5)); memcpy(jmp + 1, &rel, 4);
@@ -347,7 +349,7 @@ static int own_load(uint64_t base, uint64_t mm, uint32_t prot, uint64_t *res) {
 static int own_ensure(pid_t pid, uint64_t base) {
     static uint8_t page[0x4000];
     uint64_t blk = base + OWN_RVA, mm = 0, r = (uint64_t)-1;
-    g_own = 0;
+    g_own = 0; g_own_cave_busy = 0;
     /* an earlier payload run made it: every page of the block is present (written once at creation). Checked with the
        page walk: kernel_proc_copyout also "succeeds" on an unmapped address (console, 2026-12-02). */
     int present = 1; uint8_t b;
@@ -2750,17 +2752,21 @@ static void own_tick(void) {
     int r = own_ensure(g_pid, g_base);
     if (r < 0) return;                                  /* libkernel not there yet (cannot happen this late): again */
     g_own_pending = 0; last_n = -1;
+    if (!g_own && g_own_cave_busy) lg("%s", own_cave_busy_hint());
     int ng = sizeof GROUPS / sizeof GROUPS[0], ok = 0, bad = 0;
     for (int i = 0; i < ng; i++) {
         const struct pgroup *g = &GROUPS[i];
-        if (!g_on[i] || !in_own(g)) continue;
+        if (!own_group_needs_log(g_on[i], in_own(g))) continue;
         int st = g_own ? group_state(g_base, g) : S_FAIL;
         if (st == S_DONE) { lg("%s: already in place (own memory block)", g->name); continue; }
-        if (st != S_ORIG || apply_group(g_base, g)) { lg("%s: SKIPPED (own memory block %s, state %d)", g->name, g_own ? "there" : "not made", st); bad++; continue; }
+        if (st != S_ORIG || apply_group(g_base, g)) { lg("%s: SKIPPED (%s, state %d)", g->name, own_skip_reason(g_own, g_own_cave_busy), st); bad++; continue; }
         lg("%s: applied (own memory block)", g->name); ok++;
     }
     if (ok) memset(g_tog_last, 0xff, sizeof g_tog_last);   /* VI-PATCH rows show the new state (Gyro Aim row: on) */
-    if (bad) notify("%d patches could not be added (see payload.log)", bad);
+    if (bad) {
+        if (!g_own && g_own_cave_busy) notify("%d patches off: another tool took the loader cave (see payload.log)", bad);
+        else notify("%d patches could not be added (see payload.log)", bad);
+    }
 }
 static void fov_tick(void) {
     int t, p;
