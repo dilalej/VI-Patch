@@ -837,7 +837,7 @@ static float g_lvl, g_lim = 1;                  /* song level gain (glides), lim
 static int play(const char *path, double start) {
     unsigned rate = 0, ch = 0;
     vr_dec *d = vr_open(path, &rate, &ch);
-    if (!d) { L("cannot open %s", path); return C_NONE; }
+    if (!d) { L("cannot open %s: %s", path, vr_open_reason()); return C_NONE; }
     g_pos_s = 0;
     if (start > 0.5 && !vr_seek(d, (unsigned long long)(start * rate))) g_pos_s = start;
     g_lvl = track_gain(g_cur);
